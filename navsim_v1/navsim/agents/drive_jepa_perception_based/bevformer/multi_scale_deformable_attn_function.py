@@ -1,3 +1,4 @@
+import math
 import torch
 from torch.cuda.amp import custom_bwd, custom_fwd
 from torch.autograd.function import Function, once_differentiable
@@ -32,7 +33,9 @@ class MultiScaleDeformableAttnFunction_fp16(Function):
         Returns:
             Tensor: has shape (bs, num_queries, embed_dims)
         """
-        ctx.im2col_step = im2col_step
+        # the kernel chunks the batch (= samples x cameras) in steps of im2col_step and needs it to divide the
+        # batch: the largest such step <= im2col_step (numerically identical for any step)
+        ctx.im2col_step = im2col_step = math.gcd(value.shape[0], im2col_step)
         output = ext_module.ms_deform_attn_forward(
             value,
             value_spatial_shapes,
@@ -108,7 +111,9 @@ class MultiScaleDeformableAttnFunction_fp32(Function):
             Tensor: has shape (bs, num_queries, embed_dims)
         """
 
-        ctx.im2col_step = im2col_step
+        # the kernel chunks the batch (= samples x cameras) in steps of im2col_step and needs it to divide the
+        # batch: the largest such step <= im2col_step (numerically identical for any step)
+        ctx.im2col_step = im2col_step = math.gcd(value.shape[0], im2col_step)
         output = ext_module.ms_deform_attn_forward(
             value,
             value_spatial_shapes,

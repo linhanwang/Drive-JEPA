@@ -117,6 +117,24 @@ bash scripts/evaluation/eval_drive_jepa_perception_based.sh
 # Or bash scripts/evaluation/eval_drive_jepa_perception_free.sh
 ```
 
+## Faster training and EMA (`dev` branch)
+
+The `dev` branch adds, for the perception-based agent on NAVSIM v1 and v2:
+
+- **GPU scoring** of the training proposals (replaces the CPU process pool), reading a numeric metric cache.
+- **EMA** of the weights: `ema_decay=0.9999` by default, validation and checkpoints use the EMA weights; `ema_decay=0` disables it.
+- **Packed caches**: a few large files instead of one directory per sample.
+
+Training on this branch needs the numeric metric cache. The caches are prebuilt, so no feature or metric caching is required:
+
+```bash
+hf download LinhanWang/Drive-JEPA-packed --repo-type dataset --local-dir $NAVSIM_EXP_ROOT
+bash scripts/training/train_drive_jepa_perception_based_packed.sh
+bash scripts/evaluation/eval_drive_jepa_perception_based_packed.sh
+```
+
+The released checkpoints evaluate as before. This branch is less thoroughly validated than `master`.
+
 ## Citation
 
 If you find Drive-JEPA useful in your research or application, please cite using this BibTex:

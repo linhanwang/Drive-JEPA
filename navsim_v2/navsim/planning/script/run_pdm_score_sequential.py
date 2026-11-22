@@ -30,6 +30,7 @@ from navsim.common.enums import SceneFrameType
 from navsim.evaluate.pdm_score import pdm_score
 from navsim.planning.metric_caching.metric_cache import MetricCache
 from navsim.planning.script.builders.worker_pool_builder import build_worker
+from navsim.planning.training.packed_cache import PackedCacheDataset, load_metric_cache, metric_cache_refs
 from navsim.planning.simulation.planner.pdm_planner.scoring.pdm_comfort_metrics import (
     ego_is_two_frame_extended_comfort,
 )
@@ -86,33 +87,37 @@ def run_pdm_score(
     traffic_agents_policy: AbstractTrafficAgentsPolicy = instantiate(
         cfg.traffic_agents_policy, simulator.proposal_sampling
     )
-    metric_cache_loader = MetricCacheLoader(Path(cfg.metric_cache_path))
+    # feature_cache_path: the agent inputs from a packed feature cache instead of the sensor blobs (metric cache per-sample
+    # or packed); momentum=false: the agent never gets the previous frame's simulated plan (calibrate_score is skipped)
+    feature_cache_path = cfg.get("feature_cache_path")
+    momentum = cfg.get("momentum", True)
+    metric_cache_paths = metric_cache_refs(cfg.metric_cache_path, "v2")
     pdm_results: List[pd.DataFrame] = []
     for a in args:
         log_names = [a["log_file"]]
         tokens = a["tokens"]
-        
-        scene_filter: SceneFilter = instantiate(cfg.train_test_split.scene_filter)
-        scene_filter.log_names = log_names
-        scene_filter.tokens = tokens
-        scene_loader = SceneLoader(
-            sensor_blobs_path=Path(cfg.sensor_blobs_path),
-            data_path=Path(cfg.navsim_log_path),
-            synthetic_scenes_path=Path(cfg.synthetic_scenes_path),
-            scene_filter=scene_filter,
-            sensor_config=agent.get_sensor_config(),
-        )
 
-        tokens_to_evaluate = list(
-            set(scene_loader.tokens) & set(metric_cache_loader.tokens)
-        )
+        if feature_cache_path:
+            feature_cache = PackedCacheDataset(feature_cache_path, agent.get_feature_builders(), [], log_names=log_names)
+            feature_rows = {t: i for i, t in enumerate(feature_cache.tokens)}
+            tokens_to_evaluate = list(set(tokens) & set(feature_rows) & set(metric_cache_paths))
+        else:
+            scene_filter: SceneFilter = instantiate(cfg.train_test_split.scene_filter)
+            scene_filter.log_names = log_names
+            scene_filter.tokens = tokens
+            scene_loader = SceneLoader(
+                sensor_blobs_path=Path(cfg.sensor_blobs_path),
+                data_path=Path(cfg.navsim_log_path),
+                synthetic_scenes_path=Path(cfg.synthetic_scenes_path),
+                scene_filter=scene_filter,
+                sensor_config=agent.get_sensor_config(),
+            )
+            tokens_to_evaluate = list(set(scene_loader.tokens) & set(metric_cache_paths))
 
         # Sort tokens by their metric cache start_time
         token_start_times: Dict[str, float] = {}
         for token in tokens_to_evaluate:
-            metric_cache_path = metric_cache_loader.metric_cache_paths[token]
-            with lzma.open(metric_cache_path, "rb") as f:
-                metric_cache: MetricCache = pickle.load(f)
+            metric_cache: MetricCache = load_metric_cache(metric_cache_paths[token])
             token_start_times[token] = metric_cache.timepoint.time_s
 
         tokens_to_evaluate = sorted(tokens_to_evaluate, key=token_start_times.get)
@@ -124,18 +129,22 @@ def run_pdm_score(
                 f"Processing scenario {idx + 1} / {len(tokens_to_evaluate)} in thread_id={thread_id}, node_id={node_id}"
             )
             try:
-                metric_cache_path = metric_cache_loader.metric_cache_paths[token]
-                with lzma.open(metric_cache_path, "rb") as f:
-                    metric_cache: MetricCache = pickle.load(f)
+                metric_cache: MetricCache = load_metric_cache(metric_cache_paths[token])
                 observation_interval = metric_cache.timepoint.time_s - past_start_time
                 if observation_interval > 0.55:
                     past_ego_simulated_states = None
-                agent_input = scene_loader.get_agent_input_from_token(token)
-                if agent.requires_scene:
+                agent_past_states = past_ego_simulated_states if momentum else None
+                if feature_cache_path:
+                    features, _ = feature_cache[feature_rows[token]]
+                    trajectory = agent.compute_trajectory_from_features(
+                        features, agent_past_states, metric_cache, observation_interval)
+                elif agent.requires_scene:
+                    agent_input = scene_loader.get_agent_input_from_token(token)
                     scene = scene_loader.get_scene_from_token(token)
                     trajectory = agent.compute_trajectory(agent_input, scene)
                 else:
-                    trajectory = agent.compute_trajectory(agent_input, past_ego_simulated_states, metric_cache, observation_interval)
+                    agent_input = scene_loader.get_agent_input_from_token(token)
+                    trajectory = agent.compute_trajectory(agent_input, agent_past_states, metric_cache, observation_interval)
 
                 score_row, ego_simulated_states = pdm_score(
                     metric_cache=metric_cache,
@@ -468,26 +477,31 @@ def main(cfg: DictConfig) -> None:
     build_logger(cfg)
     worker = build_worker(cfg)
 
-    # Extract scenes based on scene-loader to know which tokens to distribute across workers
-    # TODO: infer the tokens per log from metadata, to not have to load metric cache and scenes here
-    scene_loader = SceneLoader(
-        sensor_blobs_path=None,
-        data_path=Path(cfg.navsim_log_path),
-        synthetic_scenes_path=Path(cfg.synthetic_scenes_path),
-        scene_filter=instantiate(cfg.train_test_split.scene_filter),
-        sensor_config=SensorConfig.build_no_sensors(),
-    )
-    metric_cache_loader = MetricCacheLoader(Path(cfg.metric_cache_path))
+    metric_cache_tokens = set(metric_cache_refs(cfg.metric_cache_path, "v2"))
+    if cfg.get("feature_cache_path"):
+        # the split's tokens per log from the feature cache's index (no navsim logs needed)
+        scene_filter: SceneFilter = instantiate(cfg.train_test_split.scene_filter)
+        feature_cache = PackedCacheDataset(cfg.feature_cache_path, [], [], log_names=scene_filter.log_names)
+        tokens_per_log: Dict[str, List[str]] = {}
+        for log_name, token in zip(feature_cache.logs, feature_cache.tokens):
+            if scene_filter.tokens is None or token in scene_filter.tokens:
+                tokens_per_log.setdefault(log_name, []).append(token)
+    else:
+        # Extract scenes based on scene-loader to know which tokens to distribute across workers
+        # TODO: infer the tokens per log from metadata, to not have to load metric cache and scenes here
+        scene_loader = SceneLoader(
+            sensor_blobs_path=None,
+            data_path=Path(cfg.navsim_log_path),
+            synthetic_scenes_path=Path(cfg.synthetic_scenes_path),
+            scene_filter=instantiate(cfg.train_test_split.scene_filter),
+            sensor_config=SensorConfig.build_no_sensors(),
+        )
+        tokens_per_log = scene_loader.get_tokens_list_per_log()
+    scene_tokens = {token for tokens in tokens_per_log.values() for token in tokens}
 
-    tokens_to_evaluate = list(
-        set(scene_loader.tokens) & set(metric_cache_loader.tokens)
-    )
-    num_missing_metric_cache_tokens = len(
-        set(scene_loader.tokens) - set(metric_cache_loader.tokens)
-    )
-    num_unused_metric_cache_tokens = len(
-        set(metric_cache_loader.tokens) - set(scene_loader.tokens)
-    )
+    tokens_to_evaluate = list(scene_tokens & metric_cache_tokens)
+    num_missing_metric_cache_tokens = len(scene_tokens - metric_cache_tokens)
+    num_unused_metric_cache_tokens = len(metric_cache_tokens - scene_tokens)
     if num_missing_metric_cache_tokens > 0:
         logger.warning(
             f"Missing metric cache for {num_missing_metric_cache_tokens} tokens. Skipping these tokens."
@@ -503,7 +517,7 @@ def main(cfg: DictConfig) -> None:
             "log_file": log_file,
             "tokens": tokens_list,
         }
-        for log_file, tokens_list in scene_loader.get_tokens_list_per_log().items()
+        for log_file, tokens_list in tokens_per_log.items()
     ]
     score_rows: List[pd.DataFrame] = worker_map(worker, run_pdm_score, data_points)
 

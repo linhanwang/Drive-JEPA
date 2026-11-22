@@ -14,9 +14,11 @@ config:
   latent: False
 
   image_architecture: resnet34
+  image_scale: 0.4  # 4 cameras at 432x768 (the released ResNet checkpoint); the feature cache depends on it
   proposal_num: 64
   num_pseudo_targets: 1
   backbone_lr_mult: 1.0
 
 checkpoint_path: ''
+cache_data: false # set by run_dataset_caching.py: builders only
 lr: 1e-4

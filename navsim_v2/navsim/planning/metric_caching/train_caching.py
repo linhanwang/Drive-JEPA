@@ -2,6 +2,7 @@ from typing import Any, Dict, List, Optional, Union
 from pathlib import Path
 import logging
 import os
+import ctypes
 import gc
 import uuid
 
@@ -40,6 +41,10 @@ def cache_scenarios(args: List[Dict[str, Union[List[str], DictConfig]]]) -> List
     #
     # This is necessary to save memory when running on large datasets.
     def cache_scenarios_internal(args: List[Dict[str, Union[Path, DictConfig]]]) -> List[CacheResult]:
+        # The forked worker inherits the parent's SceneLoader of all logs (~10 GB of Python objects): every
+        # gc.collect() (PDMClosedPlanner.initialize does one per scenario) would traverse it, 0.5 s each. Freeze the
+        # inherited heap so the collector only looks at the worker's own objects.
+        gc.freeze()
 
         def cache_single_scenario(
             scene_dict: Dict[str, Any], processor: MetricCacheProcessor
@@ -63,57 +68,46 @@ def cache_scenarios(args: List[Dict[str, Union[List[str], DictConfig]]]) -> List
 
         node_id = int(os.environ.get("NODE_RANK", 0))
         thread_id = str(uuid.uuid4())
-
-        log_names = [a["log_file"] for a in args]
-        tokens = [t for a in args for t in a["tokens"]]
         cfg: DictConfig = args[0]["cfg"]
-
-        scene_filter: SceneFilter = instantiate(cfg.train_test_split.scene_filter)
-        scene_filter.log_names = log_names
-        scene_filter.tokens = tokens
-        scene_loader = SceneLoader(
-            sensor_blobs_path=None,
-            data_path=Path(cfg.navsim_log_path),
-            synthetic_scenes_path=Path(cfg.synthetic_scenes_path),
-            scene_filter=scene_filter,
-            sensor_config=SensorConfig.build_no_sensors(),
-        )
 
         # Create feature preprocessor
         assert cfg.metric_cache_path is not None, f"Cache path cannot be None when caching, got {cfg.metric_cache_path}"
-
         processor = MetricCacheProcessor(
             cache_path=cfg.metric_cache_path,
             force_feature_computation=cfg.force_feature_computation,
             proposal_sampling=instantiate(cfg.proposal_sampling),
         )
-
-        logger.info(f"Extracted {len(scene_loader)} scenarios for thread_id={thread_id}, node_id={node_id}.")
         num_failures = 0
         num_successes = 0
         all_file_cache_metadata: List[Optional[CacheMetadataEntry]] = []
-        for idx, scene_dict in enumerate(scene_loader.scene_frames_dicts.values()):
-            logger.info(
-                f"Processing scenario {idx + 1} / {len(scene_loader.scene_frames_dicts)} in thread_id={thread_id}, node_id={node_id}"
+        # One SceneLoader per log (as run_dataset_caching.py): a loader of a worker's whole share (~10k scenes of
+        # navtrain) is a 12 GB heap that the per-scenario gc.collect() traverses, and 10 of them swap this machine.
+        for a in args:
+            scene_filter: SceneFilter = instantiate(cfg.train_test_split.scene_filter)
+            scene_filter.log_names = [a["log_file"]]
+            scene_filter.tokens = list(a["tokens"])
+            scene_loader = SceneLoader(
+                sensor_blobs_path=None,
+                data_path=Path(cfg.navsim_log_path),
+                synthetic_scenes_path=Path(cfg.synthetic_scenes_path),
+                scene_filter=scene_filter,
+                sensor_config=SensorConfig.build_no_sensors(),
             )
-            file_cache_metadata = cache_single_scenario(scene_dict, processor)
+            logger.info(f"Extracted {len(scene_loader)} scenarios of {a['log_file']} for thread_id={thread_id}, node_id={node_id}.")
+            for idx, scene_dict in enumerate(scene_loader.scene_frames_dicts.values()):
+                file_cache_metadata = cache_single_scenario(scene_dict, processor)
+                num_failures += 0 if file_cache_metadata else 1
+                num_successes += 1 if file_cache_metadata else 0
+                all_file_cache_metadata += [file_cache_metadata]
+            for idx, (scene_path, _) in enumerate(scene_loader.synthetic_scenes.values()):
+                file_cache_metadata = cache_single_synthetic_scenario(scene_path, processor)
+                num_failures += 0 if file_cache_metadata else 1
+                num_successes += 1 if file_cache_metadata else 0
+                all_file_cache_metadata += [file_cache_metadata]
+            logger.info(f"Processed {len(scene_loader)} scenarios of {a['log_file']} ({num_successes} done) in thread_id={thread_id}")
+            del scene_loader
             gc.collect()
-
-            num_failures += 0 if file_cache_metadata else 1
-            num_successes += 1 if file_cache_metadata else 0
-            all_file_cache_metadata += [file_cache_metadata]
-
-        for idx, (scene_path, _) in enumerate(scene_loader.synthetic_scenes.values()):
-            logger.info(
-                f"Processing synthetic scenario {idx + 1} / {len(scene_loader.synthetic_scenes)} in thread_id={thread_id}, node_id={node_id}"
-            )
-            file_cache_metadata = cache_single_synthetic_scenario(scene_path, processor)
-            gc.collect()
-
-            num_failures += 0 if file_cache_metadata else 1
-            num_successes += 1 if file_cache_metadata else 0
-            all_file_cache_metadata += [file_cache_metadata]
-
+            ctypes.CDLL("libc.so.6").malloc_trim(0)  # return the log's freed heap to the OS (fragmentation)
         logger.info(f"Finished processing scenarios for thread_id={thread_id}, node_id={node_id}")
         return [
             CacheResult(

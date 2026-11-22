@@ -66,8 +66,11 @@ class DriveJEPAFeatureBuilder(AbstractFeatureBuilder):
     def compute_features(self, agent_input: AgentInput) -> Dict[str, torch.Tensor]:
         """Inherited, see superclass."""
 
-        features = _get_bev_feature(agent_input, return_images=self._config.use_resnet)
-        if not self._config.use_resnet:
+        if self._config.use_resnet:
+            features = _get_bev_feature(agent_input, scale=self._config.image_scale, return_images=True,
+                                        layout=self._config.image_layout)
+        else:
+            features = _get_bev_feature(agent_input)
             features.update(self._get_camera_feature(agent_input))
 
         ego_feature_list=[]

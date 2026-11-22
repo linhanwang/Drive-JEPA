@@ -1,0 +1,24 @@
+hydra:
+  run:
+    dir: ${output_dir}
+  output_subdir: ${output_dir}/code/hydra           # Store hydra's config breakdown here for debugging
+  searchpath:                                       # Only <exp_dir> in these paths are discoverable
+    - pkg://navsim.planning.script.config.common
+  job:
+    chdir: False
+
+defaults:
+  - default_common
+  - default_evaluation
+  - default_scoring_parameters
+  - agent: navsim_agent
+  - _self_
+  - override train_test_split: navtest
+
+metric_cache_path: ${oc.env:NAVSIM_EXP_ROOT}/Drive-JEPA-cache/metric_cache # path to metric cache
+cache_path: ??? # packed feature cache of the split (run_dataset_caching.py cache_format=packed)
+trajectory_file: null # submission pickle to score instead of running inference
+batch_size: 32 # inference batch size
+num_workers: 8 # inference DataLoader workers
+u8_images: true # uint8 images through the loader, divided by 255 on the GPU (bit-identical)
+diversity: false # also the proposal diversity D per token (navsim.evaluate.diversity), a `diversity` column in the CSV

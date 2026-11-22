@@ -74,6 +74,10 @@ class SpatialCrossAttention(BaseModule):
         self.embed_dims = embed_dims
         self.num_cams = num_cams
         self.output_proj = nn.Linear(embed_dims, embed_dims)
+        # which queries a camera sees: each sample's own bev_mask; off: batch item 0's for all samples (BEVFormer's
+        # mask_per_img[0], the released checkpoints were trained with it), which mixes samples whose masks differ
+        # (the refiner's proposal queries). Identical at batch size 1.
+        self.per_sample_query = False
         self.batch_first = batch_first
         self.init_weight()
 
@@ -130,7 +134,6 @@ class SpatialCrossAttention(BaseModule):
         """
 
         query=query.to(torch.float32)
-        key=key.to(torch.float32)
         value=value.to(torch.float32)
        #query_pos=query_pos.to(torch.float32)
         reference_points_cam=reference_points_cam.to(torch.float32)
@@ -143,57 +146,48 @@ class SpatialCrossAttention(BaseModule):
 
             if residual is None:
                 inp_residual = query
-                slots = torch.zeros_like(query)
             if query_pos is not None:
                 query = query + query_pos
 
             bs, num_query, _ = query.size()
 
             D = reference_points_cam.size(3)
-            indexes = []
-            for i, mask_per_img in enumerate(bev_mask):
-                index_query_per_img = mask_per_img[0].sum(-1).nonzero().squeeze(-1)
-                indexes.append(index_query_per_img)
-            max_len = max([len(each) for each in indexes])
-            if max_len == 0:
-                # No valid BEV queries; skip attention to avoid invalid CUDA launches.
-                return inp_residual
+            # Every camera attends to every query, and a camera's output for the queries it does not see (batch item
+            # 0's mask, as before) is zeroed before the sum over cameras. Static shapes: no host sync for the hit
+            # counts and no per-sample / per-camera index gathers and scatters with their autograd nodes.
+            # The attended queries are unchanged: the deformable attention is per query, and adding exact
+            # zeros does not change a float sum.
+            if self.per_sample_query:
+                hit = (bev_mask.sum(-1) > 0).permute(1, 0, 2)  # (bs, num_cams, num_query)
+                seen = hit.flatten(1).any(-1)[:, None, None]  # (bs, 1, 1): some query of the sample is seen
+            else:
+                hit = (bev_mask[:, 0].sum(-1) > 0)[None]  # (1, num_cams, num_query)
+                seen = hit.any()
+            queries_rebatch = query[:, None].expand(bs, self.num_cams, num_query, self.embed_dims)
+            reference_points_rebatch = reference_points_cam.permute(1, 0, 2, 3, 4)  # (bs, num_cams, num_query, D, 2)
 
-            # each camera only interacts with its corresponding BEV queries. This step can  greatly save GPU memory.
-            queries_rebatch = query.new_zeros(
-                [bs, self.num_cams, max_len, self.embed_dims])
-            reference_points_rebatch = reference_points_cam.new_zeros(
-                [bs, self.num_cams, max_len, D, 2])
+            num_cams, l, bs, embed_dims = value.shape
 
-            for j in range(bs):
-                for i, reference_points_per_img in enumerate(reference_points_cam):
-                    index_query_per_img = indexes[i]
-                    queries_rebatch[j, i, :len(index_query_per_img)] = query[j, index_query_per_img]
-                    reference_points_rebatch[j, i, :len(index_query_per_img)] = reference_points_per_img[
-                        j, index_query_per_img]
-
-            num_cams, l, bs, embed_dims = key.shape
-
-            key = key.permute(2, 0, 1, 3).reshape(
-                bs * self.num_cams, l, self.embed_dims)
             value = value.permute(2, 0, 1, 3).reshape(
                 bs * self.num_cams, l, self.embed_dims)
 
             if self.full_attention:
-                queries = self.encoder(tgt=queries_rebatch.view(bs * self.num_cams, max_len, self.embed_dims),
-                                       memory=key).view(bs, self.num_cams, max_len, self.embed_dims)
+                key = key.to(torch.float32).permute(2, 0, 1, 3).reshape(bs * self.num_cams, l, self.embed_dims)
+                queries = self.encoder(tgt=queries_rebatch.reshape(bs * self.num_cams, num_query, self.embed_dims),
+                                       memory=key).view(bs, self.num_cams, num_query, self.embed_dims)
 
-            else:
-                queries = self.deformable_attention(query=queries_rebatch.view(bs * self.num_cams, max_len, self.embed_dims),
-                                                    key=key, value=value,
-                                                    reference_points=reference_points_rebatch.view(bs * self.num_cams, max_len,
-                                                                                                   D, 2),
+            else:  # key is unused by the deformable attention (value only)
+                queries = self.deformable_attention(query=queries_rebatch.reshape(bs * self.num_cams, num_query, self.embed_dims),
+                                                    key=None, value=value,
+                                                    reference_points=reference_points_rebatch.reshape(bs * self.num_cams, num_query,
+                                                                                                      D, 2),
                                                     spatial_shapes=spatial_shapes,
-                                                    level_start_index=level_start_index).view(bs, self.num_cams, max_len,
+                                                    level_start_index=level_start_index).view(bs, self.num_cams, num_query,
                                                                                               self.embed_dims)
-            for j in range(bs):
-                for i, index_query_per_img in enumerate(indexes):
-                    slots[j, index_query_per_img] += queries[j, i, :len(index_query_per_img)]
+            queries = torch.where(hit[..., None], queries, queries.new_zeros(()))
+            slots = queries[:, 0]
+            for i in range(1, self.num_cams):  # camera order, as the compacted per-camera +=
+                slots = slots + queries[:, i]
 
             count = bev_mask.sum(-1) > 0
             count = count.permute(1, 2, 0).sum(-1)
@@ -202,6 +196,8 @@ class SpatialCrossAttention(BaseModule):
             slots = self.output_proj(slots)
 
             res=self.dropout(slots) + inp_residual
+            # no query is seen by any camera: the residual alone, as the compacted version's early return
+            res = torch.where(seen, res, inp_residual)
 
         # res=res.to(torch.float16)
 
@@ -362,7 +358,8 @@ class MSDeformableAttention3D(BaseModule):
 
         bs, num_query, _ = query.shape
         bs, num_value, _ = value.shape
-        assert (spatial_shapes[:, 0] * spatial_shapes[:, 1]).sum() == num_value
+        # (no `assert (spatial_shapes[:, 0] * spatial_shapes[:, 1]).sum() == num_value`: a host sync per call; the
+        # shapes come from the image encoder's feature map)
 
         value = self.value_proj(value)
         if key_padding_mask is not None:

@@ -29,23 +29,43 @@ class ResNetImgEncoder(nn.Module):
             num_outs=self.num_outs,
             relu_before_extra_convs=True
         )
+        # NHWC conv weights/activations: cuDNN fp16 kernels run natively in channels_last (no nchw<->nhwc transposes)
+        self.img_backbone.to(memory_format=torch.channels_last)
+        self.img_neck.to(memory_format=torch.channels_last)
         self.level_embeds = nn.Parameter(torch.randn(self.num_feature_levels, self.embed_dims))
         self.cams_embeds = nn.Parameter(torch.randn([self.num_cams, self.embed_dims]))
 
-    def forward(self, img, len_queue=None, **kwargs):
-
-        B, N, C, H, W = img.size()
-        img = img.reshape(B * N, C, H, W)
+    def _features(self, img):
+        """(n, 3, H, W) -> the stride-32 FPN level (n, C, H / 32, W / 32)"""
         if self.use_grid_mask:
             img = self.grid_mask(img)
-
+        img = img.contiguous(memory_format=torch.channels_last)
         img_feats = self.img_backbone(img)
-        img_feats = self.img_neck(img_feats[-self.num_outs:])
+        return self.img_neck(img_feats[-self.num_outs:])[-1]
 
+    def forward(self, img, len_queue=None, **kwargs):
+        """img: (B, N, 3, H, W), or a list of N (B, 3, H_i, W_i) cameras of possibly different sizes (multiples of
+        32). Cameras of one size go through the backbone together; the feature maps are zero padded (bottom / right)
+        to the largest, the padded cells being masked by img_valid in the encoder's point sampling."""
+        if torch.is_tensor(img):
+            B, N = img.shape[:2]
+            img = list(img.unbind(1))
+        else:
+            B, N = img[0].shape[0], len(img)
+        groups = {}
+        for i, x in enumerate(img):
+            groups.setdefault(tuple(x.shape[-2:]), []).append(i)
+        Hf = max(h for h, _ in groups) // 32
+        Wf = max(w for _, w in groups) // 32
+        feat = None
+        for (h, w), idx in groups.items():
+            f = self._features(torch.cat([img[i] for i in idx], 0))  # (len(idx) * B, C, h / 32, w / 32)
+            f = f.view(len(idx), B, *f.shape[1:]).transpose(0, 1)  # (B, n, C, hf, wf)
+            if feat is None:
+                feat = f.new_zeros(B, N, f.shape[2], Hf, Wf)
+            feat[:, idx, :, :f.shape[-2], :f.shape[-1]] = f
         # only the last (stride-32) level is used
-        img_feat = img_feats[-1]
-        BN, C, H, W = img_feat.size()
-        feat = img_feat.view(B, int(BN / B), C, H, W)
+        B, N, C, H, W = feat.shape
 
         bs, num_cam, c, h, w = feat.shape
         spatial_shape = (h, w)

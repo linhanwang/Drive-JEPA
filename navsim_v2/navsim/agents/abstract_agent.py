@@ -73,15 +73,20 @@ class AbstractAgent(torch.nn.Module, ABC):
         :param current_input: Dataclass with agent inputs.
         :return: Trajectory representing the predicted ego's position in future
         """
-        self.eval()
         features: Dict[str, torch.Tensor] = {}
         # build features
         for builder in self.get_feature_builders():
             features.update(builder.compute_features(agent_input))
+        return self.compute_trajectory_from_features(features, past_ego_simulated_states, metric_cache, observation_interval)
 
+    def compute_trajectory_from_features(self, features: Dict[str, torch.Tensor], past_ego_simulated_states=None, metric_cache=None, observation_interval=None) -> Trajectory:
+        """
+        compute_trajectory from the features of one sample (as the feature builders return them, e.g. from a feature cache).
+        """
+        self.eval()
         # add batch dimension
         features = {k: v.unsqueeze(0).cuda() for k, v in features.items()}
-        
+
         features['past_ego_simulated_states'] = past_ego_simulated_states
         features['metric_cache'] = metric_cache 
         features['observation_interval'] = observation_interval

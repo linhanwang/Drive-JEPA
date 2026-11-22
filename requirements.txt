@@ -42,6 +42,7 @@ ujson  # Used in serialiation_callback.py
 pytorch-lightning==2.2.1
 protobuf==4.25.3
 wandb
+zstandard
 
 einops
 notebook

@@ -15,6 +15,10 @@ class DriveJEPAConfig:
 
     traj_bev: bool=True
     traj_proposal_query: bool=True
+    # Bev_refiner at batch size > 1: each sample's temporal self-attention uses its own query and reference points, and
+    # its spatial cross-attention its own camera masks. Off (as the released checkpoints were trained), samples of a
+    # batch are mixed; see the per_sample_query attributes. Identical at batch size 1.
+    refiner_per_sample: bool = False
 
     double_score: bool=False
 
@@ -43,12 +47,21 @@ class DriveJEPAConfig:
     tf_num_head: int = 8
     tf_dropout: float = 0
     num_bev_layers: int=1
-    # "vit_large": V-JEPA ViT-L on front camera (2 frames); "resnet34": timm ResNet34 on 4 surround cameras (1 frame)
+    # "vit_large": V-JEPA ViT-L on the front camera, 2 frames at 256x512; "resnet34": timm ResNet34 + FPN on the 4
+    # surround cameras (b0, f0, l0, r0), 1 frame, each 1080x1920 scaled by image_scale (0.4: 432x768, padded to 448x768
+    # as the released ResNet checkpoint) and stored as uint8 in the cache, normalized on the GPU
     image_architecture: str = "vit_large"
-    # number of pseudo targets sampled from simulator-scored anchors per sample
-    num_pseudo_targets: int = 4
-    # learning rate multiplier of the image backbone
-    backbone_lr_mult: float = 0.1
+    image_scale: float = 0.4
+    # ResNet camera layout: "surround" = b0, f0, l0, r0 full frames (the released checkpoint); "front3" = l0, f0, r0
+    # with TransFuser's crops (rows 28:-28, l0/r0 columns 416:-416), so image_scale 0.25 is TransFuser's 1024x256 budget
+    image_layout: str = "surround"
+    num_pseudo_targets: int = 4  # pseudo targets sampled from the simulator-scored anchors per sample
+    backbone_lr_mult: float = 0.1  # learning rate multiplier of the image backbone
+    vit_activation_checkpointing: bool = True  # recompute the ViT blocks in the backward (less memory, slower)
+    compile_backbone: bool = False  # torch.compile the ViT forward in training
+    # training PDMS on the GPU (score_module/navsim_score_gpu.py, numeric metric cache of
+    # scripts/misc/build_score_cache.py); False: the shapely scorer in a process pool (the reference implementation)
+    gpu_score: bool = True
 
     # loss weights
     trajectory_weight: float = 1
@@ -154,7 +167,9 @@ class DriveJEPAConfig:
 
     @property
     def num_cams(self) -> int:
-        return 4 if self.use_resnet else 1
+        if not self.use_resnet:
+            return 1
+        return {"surround": 4, "front3": 3}[self.image_layout]
 
     @property
     def bev_semantic_frame(self) -> Tuple[int, int]:

@@ -33,6 +33,10 @@ class BEVFormerEncoder(TransformerLayerSequence):
 
         self.num_points_in_pillar = num_points_in_pillar
         self.pc_range = pc_range
+        # proposal-query path: the temporal self-attention's reference points per (sample, queue entry) in the
+        # interleaved order of its values (see TemporalSelfAttention.per_sample_query); off: cat([ref, ref]), which pairs
+        # entry 2i+j with sample (2i+j) % bs (the released checkpoints were trained with it)
+        self.per_sample_query = False
         self.fp16_enabled = False
 
         bev_h=bev_h
@@ -138,6 +142,11 @@ class BEVFormerEncoder(TransformerLayerSequence):
         reference_points_cam = reference_points_cam[..., 0:2] / torch.maximum(
             reference_points_cam[..., 2:3], torch.ones_like(reference_points_cam[..., 2:3]) * eps)
 
+        if "img_valid" in img_metas:  # cameras of different sizes padded to img_shape: outside a camera's valid
+            # (h, w) the frame is zero, so the query is not seen by it
+            valid = img_metas["img_valid"].to(reference_points_cam.dtype)[None, :, :, None]  # (1, B, N, 1, 2)
+            bev_mask = (bev_mask & (reference_points_cam[..., 0:1] < valid[..., 1:2])
+                        & (reference_points_cam[..., 1:2] < valid[..., 0:1]))
         reference_points_cam[..., 0] /= img_metas['img_shape'][0][0][1]
         reference_points_cam[..., 1] /= img_metas['img_shape'][0][0][0]
 
@@ -234,7 +243,10 @@ class BEVFormerEncoder(TransformerLayerSequence):
             if ref_2d is not None:
                 ref_pos =( ref_2d[:, :, None, :2]+32)/64
 
-                hybird_ref_2d = torch.cat([ref_pos, ref_pos])
+                if self.per_sample_query:
+                    hybird_ref_2d = torch.stack([ref_pos, ref_pos], 1).flatten(0, 1)
+                else:
+                    hybird_ref_2d = torch.cat([ref_pos, ref_pos])
 
                 zs = torch.linspace(self.pc_range[2]-self.lidar_height, self.pc_range[5]-self.lidar_height, self.num_points_in_pillar, dtype=torch.float32,
                                     device=ref_2d.device)
@@ -418,6 +430,11 @@ class BEVFormerLayer(MyCustomBaseTransformerLayer):
         for layer in self.operation_order:
             # temporal self attention
             if layer == 'self_attn':
+                shape_key = (bev_h, bev_w, query.device)
+                if getattr(self, "_bev_shape_key", None) != shape_key:  # constants: not two blocking H2D copies per call
+                    self._bev_shape_key = shape_key
+                    self._bev_spatial_shapes = torch.tensor([[bev_h, bev_w]], device=query.device)
+                    self._bev_level_start_index = torch.tensor([0], device=query.device)
                 query = self.attentions[attn_index](
                     query,
                     prev_bev,
@@ -428,9 +445,8 @@ class BEVFormerLayer(MyCustomBaseTransformerLayer):
                     attn_mask=attn_masks[attn_index],
                     key_padding_mask=query_key_padding_mask,
                     reference_points=ref_2d,
-                    spatial_shapes=torch.tensor(
-                        [[bev_h, bev_w]], device=query.device),
-                    level_start_index=torch.tensor([0], device=query.device),
+                    spatial_shapes=self._bev_spatial_shapes,
+                    level_start_index=self._bev_level_start_index,
                     **kwargs)
                 attn_index += 1
                 identity = query

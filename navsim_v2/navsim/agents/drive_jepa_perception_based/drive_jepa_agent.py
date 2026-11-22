@@ -14,10 +14,9 @@ from navsim.agents.drive_jepa_perception_based.drive_jepa_features import DriveJ
 from navsim.agents.drive_jepa_perception_based.drive_jepa_model import DriveJEPAModel
 from navsim.agents.transfuser.transfuser_loss import _agent_loss
 from navsim.common.dataclasses import SensorConfig
-from navsim.common.dataloader import MetricCacheLoader
+from navsim.planning.training.packed_cache import metric_cache_refs, metric_cache_root
 from navsim.common.utils import mean_time_every_5_calls
 
-from .score_module.compute_navsim_score import get_scores, get_sub_score
 
 
 class DriveJEPAAgent(AbstractAgent):
@@ -26,25 +25,44 @@ class DriveJEPAAgent(AbstractAgent):
         config: DriveJEPAConfig,
         lr: float,
         checkpoint_path: str = None,
+        cache_data: bool = False,
     ):
+        """
+        :param cache_data: only the feature/target builders are used (dataset caching): no model, no score pool
+        """
         super().__init__(config.trajectory_sampling)
         self._config = config
         self._lr = lr
         self._checkpoint_path = checkpoint_path
 
-        cache_data = False
-
         if not cache_data:
             self._pad_model = DriveJEPAModel(config)
+            if config.compile_backbone and self._checkpoint_path == "":  # training
+                self._pad_model._backbone.compile_backbone()
 
         if not cache_data and self._checkpoint_path == "":  # only for training
             self.bce_logit_loss = nn.BCEWithLogitsLoss()
+            self.gpu_score = bool(config.gpu_score)
 
-            self.persistent_pool = ProcessPoolExecutor(max_workers=16)
-
-            metric_cache = MetricCacheLoader(Path(os.getenv("NAVSIM_EXP_ROOT") + "/Drive-JEPA-cache/train_metric_cache_v2_pruned"))
-            self.train_metric_cache_paths = metric_cache.metric_cache_paths
-            self.test_metric_cache_paths = metric_cache.metric_cache_paths
+            if self.gpu_score:
+                from .score_module.navsim_score_gpu import ScoreCache, score_cache_root
+                score_cache_dir = score_cache_root(os.getenv("NAVSIM_EXP_ROOT") + "/train_metric_cache_v2_gpu")
+                if not os.path.isdir(score_cache_dir):
+                    raise FileNotFoundError(
+                        f"numeric metric cache {score_cache_dir} not found: download it from "
+                        "https://huggingface.co/datasets/LinhanWang/Drive-JEPA-packed or build it with "
+                        "scripts/misc/build_score_cache.py (NAVSIM_SCORE_CACHE overrides the location)")
+                self._score_cache = ScoreCache(score_cache_dir)
+                self._gpu_scorer = None  # built on the first compute_score, on the proposals' device
+                metric_cache_paths = {t: t for t in self._score_cache.tokens}  # the tokens with a metric cache
+            else:  # the process pool over the v2 metric cache pickles (packed or per-sample, NAVSIM_METRIC_CACHE)
+                from .score_module.compute_navsim_score import get_scores
+                self.get_scores = get_scores
+                self.persistent_pool = ProcessPoolExecutor(max_workers=16)
+                metric_cache_paths = metric_cache_refs(
+                    metric_cache_root(os.getenv("NAVSIM_EXP_ROOT") + "/Drive-JEPA-cache/train_metric_cache_v2_pruned"), "v2")
+            self.train_metric_cache_paths = metric_cache_paths
+            self.test_metric_cache_paths = metric_cache_paths
         
         poses = np.load("./data/8192.npy")
         self.anchors = poses[:, 4::5]
@@ -75,7 +93,7 @@ class DriveJEPAAgent(AbstractAgent):
             cam_r0=[3],
             cam_r1=[],
             cam_r2=[],
-            cam_b0=[3],
+            cam_b0=[] if self._config.use_resnet and self._config.image_layout == "front3" else [3],
             lidar_pc=[],
         )
 
@@ -93,7 +111,7 @@ class DriveJEPAAgent(AbstractAgent):
         chunks = [data_points[i : i + 2] for i in range(0, len(data_points), 2)]
 
         # Submit all tasks at once and collect results more efficiently
-        futures = [self.persistent_pool.submit(get_scores, chunk) for chunk in chunks]
+        futures = [self.persistent_pool.submit(self.get_scores, chunk) for chunk in chunks]
 
         # Use list comprehension with extend for faster flattening
         all_res = [item for future in futures for item in future.result()]
@@ -108,6 +126,21 @@ class DriveJEPAAgent(AbstractAgent):
 
         target_trajectory = targets["trajectory"]
         proposals = proposals.detach()
+
+        if self.gpu_score:
+            if self._gpu_scorer is None:
+                from .score_module.navsim_score_gpu import NavsimScoreGPU
+                self._gpu_scorer = NavsimScoreGPU(self._score_cache, proposals.device)
+            scores, key_agent_corners, key_agent_labels, all_ego_areas = self._gpu_scorer(proposals, targets["token"])
+            target_scores = scores.float()
+            final_scores = target_scores[:, :, -1]
+            best_scores = torch.amax(final_scores, dim=-1)
+            if test:
+                l2_2s = torch.linalg.norm(proposals[:, 0] - target_trajectory, dim=-1)[:, :4]
+                return final_scores[:, 0].mean(), best_scores.mean(), final_scores, l2_2s.mean(), target_scores[:, 0]
+            scores_index = [self._score_cache.scores_index(token) for token in targets["token"]]
+            return (final_scores, best_scores, target_scores, key_agent_corners.float(), key_agent_labels,
+                    all_ego_areas, scores_index)
 
         data_points = [
             {"token": metric_cache_paths[token], "poses": poses, "test": test}
@@ -135,12 +168,11 @@ class DriveJEPAAgent(AbstractAgent):
             pred_states = agents_state[..., :-1].reshape(gt_states.shape)
             pred_logits = agents_state[..., -1:].reshape(gt_valid.shape)
 
-            pred_l1_loss = F.l1_loss(pred_states, gt_states, reduction="none")[gt_valid]
-
-            if len(pred_l1_loss):
-                pred_l1_loss = pred_l1_loss.mean()
-            else:
-                pred_l1_loss = pred_states.mean() * 0
+            # mean L1 over the valid key agents, as a masked sum: `l1[gt_valid].mean()` is a nonzero() host sync
+            l1 = F.l1_loss(pred_states, gt_states, reduction="none")
+            mask = gt_valid.reshape(gt_valid.shape + (1,) * (l1.dim() - gt_valid.dim()))
+            n_elem = gt_valid.sum() * (l1.numel() // gt_valid.numel())
+            pred_l1_loss = (l1 * mask).sum() / n_elem.clamp(min=1)  # 0 when nothing is valid
 
             pred_ce_loss = F.binary_cross_entropy_with_logits(pred_logits, gt_valid.to(torch.float32), reduction="mean")
 
@@ -218,12 +250,20 @@ class DriveJEPAAgent(AbstractAgent):
 
         return trajectory_loss, min_loss, inter_loss, min_loss_list, inter_loss_list
 
-    def trajectory_loss_anchors(self, proposal_list, target_trajectory, config, scores_index): 
+    def _anchors_on(self, device, dtype):
+        # torch copy of self.anchors kept on the training device (plain attribute: not part of the state_dict)
+        cached = getattr(self, "_anchors_t", None)
+        if cached is None or cached.device != device or cached.dtype != dtype:
+            self._anchors_t = cached = torch.from_numpy(self.anchors).to(device=device, dtype=dtype)
+        return cached
+
+    def trajectory_loss_anchors(self, proposal_list, target_trajectory, config, scores_index, num_pseudo=4):
         trajectory_loss = 0
 
         min_loss_list = []
         inter_loss_list = []
-        for proposals_i, idx_arr in zip(proposal_list, scores_index):
+        # zip with scores_index: one iteration per refinement stage (the batch is larger than the number of stages)
+        for proposals_i, _ in zip(proposal_list, scores_index):
             min_loss = (
                 torch.linalg.norm(proposals_i - target_trajectory[:, None], dim=-1, ord=1)
                 .mean(-1)
@@ -231,34 +271,30 @@ class DriveJEPAAgent(AbstractAgent):
                 .mean()
             )
 
-            pseudo_min_loss = 0 
-            # Use scores_index to build pseudo targets from anchors
+            # Use scores_index to build pseudo targets from anchors: up to num_pseudo sampled anchors per sample (same
+            # np.random draws as the per-sample loop it replaces, but one host->device copy and one batched loss)
+            K = num_pseudo
+            sampled = np.zeros((len(scores_index), K), dtype=np.int64)
+            valid = np.zeros((len(scores_index), K), dtype=bool)
             for i, idx_arr in enumerate(scores_index):
-                if idx_arr.shape[0] == 0:
-                    continue
-
-                if idx_arr.shape[0] > config.num_pseudo_targets:
-                    sampled_idx = np.random.choice(idx_arr, size=config.num_pseudo_targets, replace=False)
+                if idx_arr.shape[0] > K:
+                    sampled_idx = np.random.choice(idx_arr, size=K, replace=False)
                 else:
                     sampled_idx = idx_arr
+                sampled[i, :len(sampled_idx)] = sampled_idx
+                valid[i, :len(sampled_idx)] = True
 
-                # self.anchors: numpy; convert to torch on same device/dtype as proposals_i
-                anchors_np = self.anchors[sampled_idx]
-                pseudo_targets = torch.from_numpy(anchors_np).to(
-                    device=proposals_i.device, dtype=proposals_i.dtype
-                )
+            anchors = self._anchors_on(proposals_i.device, proposals_i.dtype)
+            pseudo_targets = anchors[torch.from_numpy(sampled).to(proposals_i.device)]  # (B, K, T, D)
+            valid_t = torch.from_numpy(valid).to(proposals_i.device)
 
-                # proposals_i: (B, P, T, D)
-                # pseudo_targets: (K, T, D)
-                diff = proposals_i[i, None] - pseudo_targets[:, None]  # (B, K, P, T, D)
-                pseudo_min_loss += (
-                    torch.linalg.norm(diff, dim=-1, ord=1)   # (B, K, P, T)
-                    .mean(-1)                                # (B, K, P)
-                    .amin(-1)                                # (B, K)
-                    .mean()                                  # scalar
-                )
-            
-            min_loss += 0.5 * pseudo_min_loss / len(scores_index) 
+            # proposals_i: (B, P, T, D) -> per (sample, anchor): min over proposals of the mean L1 distance
+            diff = proposals_i[:, None] - pseudo_targets[:, :, None]  # (B, K, P, T, D)
+            per_anchor = torch.linalg.norm(diff, dim=-1, ord=1).mean(-1).amin(-1)  # (B, K)
+            # mean over each sample's valid anchors, summed over the samples (0 for a sample without anchors)
+            pseudo_min_loss = ((per_anchor * valid_t).sum(-1) / valid_t.sum(-1).clamp(min=1)).sum()
+
+            min_loss += 0.5 * pseudo_min_loss / len(scores_index)
 
             inter_loss = self.diversity_loss(proposals_i)
             trajectory_loss = config.prev_weight * trajectory_loss + min_loss + inter_loss * config.inter_weight
@@ -279,7 +315,7 @@ class DriveJEPAAgent(AbstractAgent):
         
         proposals = proposals.detach()
         
-        trajectory_loss, min_loss, inter_loss, min_loss_list, inter_loss_list = self.trajectory_loss_anchors(proposal_list, target_trajectory, config, scores_index)
+        trajectory_loss, min_loss, inter_loss, min_loss_list, inter_loss_list = self.trajectory_loss_anchors(proposal_list, target_trajectory, config, scores_index, num_pseudo=config.num_pseudo_targets)
 
         min_loss0 = min_loss_list[0]
         inter_loss0 = inter_loss_list[0]
@@ -354,6 +390,9 @@ class DriveJEPAAgent(AbstractAgent):
         return self.pad_loss(targets, pred, self._config)
 
     def get_optimizers(self):
+        # Smaller lr for vjepa encoder
+        # default (foreach) Adam: fused=True is slower here (torch 2.1, RTX 4090: 48 vs 28 ms per step for the ~300M
+        # parameters with GradScaler) and saves no host sync (foreach keeps the step counters on the CPU)
         return torch.optim.Adam(
             [
                 {"params": self._pad_model._backbone.parameters(), "lr": self._config.backbone_lr_mult * self._lr},

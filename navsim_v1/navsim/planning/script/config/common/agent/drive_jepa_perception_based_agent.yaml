@@ -14,4 +14,5 @@ config:
   latent: False
 
 checkpoint_path: ''
+cache_data: false # set by run_dataset_caching.py: builders only
 lr: 1e-4

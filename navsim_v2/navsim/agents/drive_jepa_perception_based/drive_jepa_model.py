@@ -17,6 +17,8 @@ from .bevformer.simple_image_encoder import ImgEncoder
 from .bevformer.resnet_image_encoder import ResNetImgEncoder
 from .drive_jepa_config import DriveJEPAConfig
 from .score_module.scorer import Scorer
+from .score_module.gpu_simulator import HAS_TRITON, WHEEL_BASE as GPU_WHEEL_BASE, GPUProposalSimulator
+from navsim.planning.simulation.planner.pdm_planner.utils.pdm_array_representation import ego_state_to_state_array
 from .traj_refiner import Traj_refiner
 
 proposal_sampling = TrajectorySampling(num_poses=40, interval_length=0.1)
@@ -29,7 +31,10 @@ class DriveJEPAModel(nn.Module):
         self.poses_num = config.num_poses
         self.state_size = 3
 
-        self._backbone = ResNetImgEncoder(config) if config.use_resnet else ImgEncoder(config)
+        if config.use_resnet:
+            self._backbone = ResNetImgEncoder(config)
+        else:
+            self._backbone = ImgEncoder(config)
         self.hist_encoding = nn.Linear(11, config.tf_d_model)
         self.init_feature = nn.Embedding(self.poses_num * config.proposal_num, config.tf_d_model)
 
@@ -39,6 +44,22 @@ class DriveJEPAModel(nn.Module):
         self.scorer = Scorer(config)
 
         self.transform = self.make_transform()
+        self._gpu_simulator = None  # calibrate_score's simulation on the GPU, built on first use
+        # ResNet path: NormalizeMultiviewImage(mean, std, to_rgb=True) of the reference feature builder, on the GPU
+        self.register_buffer("resnet_mean", torch.tensor([123.675, 116.28, 103.53]).view(1, 1, 3, 1, 1), persistent=False)
+        self.register_buffer("resnet_stdinv", (1 / torch.tensor([58.395, 57.12, 57.375], dtype=torch.float64))
+                             .float().view(1, 1, 3, 1, 1), persistent=False)
+
+    def resnet_images(self, cam: torch.Tensor) -> torch.Tensor:
+        """one camera, uint8 (B, 3, h, w) as loaded (RGB) -> the reference's normalized float input, zero padded to a
+        multiple of 32 (PadMultiViewImage(size_divisor=32, pad_val=0), after the normalization)"""
+        x = cam.flip(1).float()  # to_rgb=True on an RGB-loaded image: channel swap, as the reference
+        x = (x - self.resnet_mean[0]) * self.resnet_stdinv[0]
+        h, w = x.shape[-2:]
+        ph, pw = (-h) % 32, (-w) % 32
+        if ph or pw:
+            x = torch.nn.functional.pad(x, (0, pw, 0, ph))
+        return x
 
     def make_transform(self):
         normalize = transforms.Normalize(
@@ -50,14 +71,18 @@ class DriveJEPAModel(nn.Module):
     def forward(self, features: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         ego_status: torch.Tensor = features["ego_status"][:, -1]
 
-        if self._config.use_resnet:
-            # 4 surround cameras (b0, f0, l0, r0), already normalized in the feature builder
-            camera_feature = features["camera_feature"]
-        else:
-            # front camera f0 only, 2 frames
+        if self._config.use_resnet:  # the layout's cameras of the last frame, each at its own size
+            camera_feature = [self.resnet_images(features[f"camera_feature_{i}"]) for i in range(self._config.num_cams)]
+        else:  # front camera only, 2 frames
             features["lidar2img"] = features["lidar2img"][:, 1:2]
             cam_f_2 = features["camera_feature_2"]
             cam_f_1 = features["camera_feature_1"]
+            if cam_f_2.dtype == torch.uint8:  # packed cache u8_images: ToTensor's k/255 done here (bit-identical)
+                # divisor as a device tensor: CUDA division by a Python scalar multiplies by its reciprocal, 1 ulp off
+                # ToTensor's division for half of the 256 values
+                d = torch.tensor(255.0, device=cam_f_2.device)
+                cam_f_2 = cam_f_2.float().div(d)
+                cam_f_1 = cam_f_1.float().div(d)
             cam_f_2 = self.transform(cam_f_2)
             cam_f_1 = self.transform(cam_f_1)
             camera_feature = torch.cat([cam_f_2[:, None], cam_f_1[:, None]], dim=1)
@@ -110,48 +135,38 @@ class DriveJEPAModel(nn.Module):
         if past_ego_simulated_states is None:
             return pdm_score
         
-        # TODO: 1. simulate states; 2. calculate EC; 3. Calibrate pdm_score
-        trajectory_states = []
-        for model_trajectory in proposals.squeeze():
-            pred_states = fast_transform_trajectory(Trajectory(model_trajectory.float().cpu().numpy()), simulator.proposal_sampling, initial_ego_state)
-            trajectory_states.append(pred_states)
+        # 1. simulate states; 2. calculate EC; 3. Calibrate pdm_score
+        if (HAS_TRITON and proposals.is_cuda
+                and initial_ego_state.car_footprint.vehicle_parameters.wheel_base == GPU_WHEEL_BASE):
+            if self._gpu_simulator is None:
+                self._gpu_simulator = GPUProposalSimulator(proposals.device)
+            ego = torch.from_numpy(ego_state_to_state_array(initial_ego_state)).to(proposals.device)
+            simulated_states = self._gpu_simulator(proposals.squeeze(0), ego).cpu().numpy()  # (P, 41, 11)
+        else:
+            trajectory_states = []
+            for model_trajectory in proposals.squeeze():
+                pred_states = fast_transform_trajectory(Trajectory(model_trajectory.float().cpu().numpy()), simulator.proposal_sampling, initial_ego_state)
+                trajectory_states.append(pred_states)
 
-        trajectory_states = np.stack(trajectory_states, axis=0)
-        extended = np.zeros((*trajectory_states.shape[:-1], 11), dtype=trajectory_states.dtype)
-        extended[:, :, :3] = trajectory_states
-        
-        simulated_states = simulator.simulate_proposals(extended, initial_ego_state)#32,41,11
-        
-        for idx, sim_state in enumerate(simulated_states):
-            interval_length = 0.1
-            overlap_start = int(observation_interval / interval_length)
+            trajectory_states = np.stack(trajectory_states, axis=0)
+            extended = np.zeros((*trajectory_states.shape[:-1], 11), dtype=trajectory_states.dtype)
+            extended[:, :, :3] = trajectory_states
 
-            current_states = past_ego_simulated_states 
-            next_states = sim_state 
+            simulated_states = simulator.simulate_proposals(extended, initial_ego_state)#32,41,11
 
-            # Ensure they have the same shape
-            assert (
-                current_states.shape == next_states.shape
-            ), "Trajectories must be of equal length"
+        interval_length = 0.1
+        overlap_start = int(observation_interval / interval_length)
+        assert past_ego_simulated_states.shape == simulated_states.shape[1:], "Trajectories must be of equal length"
 
-            # Extract only the overlapping part
-            current_states_overlap = current_states[overlap_start:]
-            next_states_overlap = next_states[:-overlap_start]
+        # the overlapping part of the previous plan's and each proposal's simulation, on aligned time steps
+        next_states_overlap = simulated_states[:, :-overlap_start]
+        current_states_overlap = np.broadcast_to(past_ego_simulated_states[overlap_start:], next_states_overlap.shape)
+        time_point_s = np.arange(next_states_overlap.shape[1]) * interval_length
 
-            # Define corresponding time points for overlap
-            n_overlap = current_states_overlap.shape[
-                0
-            ]  # Compute the actual number of overlapping steps
-            time_point_s = (
-                np.arange(n_overlap) * interval_length
-            )  # Generate aligned time steps
-
-            # Compute two-frame extended comfort
-            two_frame_comfort = ego_is_two_frame_extended_comfort(
-                current_states_overlap[None, :],
-                next_states_overlap[None, :],
-                time_point_s,
-            )[0].astype(np.float64)
-            pdm_score[:, idx] = (14.0 * pdm_score[:, idx] + 2.0 * two_frame_comfort) / 16.0
+        # two-frame extended comfort of all proposals in one call (per row: the same values as one call per proposal)
+        two_frame_comfort = ego_is_two_frame_extended_comfort(
+            current_states_overlap, next_states_overlap, time_point_s
+        ).astype(np.float64)
+        pdm_score = (14.0 * pdm_score + 2.0 * torch.from_numpy(two_frame_comfort).to(pdm_score)) / 16.0
 
         return pdm_score

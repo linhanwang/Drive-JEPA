@@ -29,8 +29,10 @@ class AgentLightningModule(pl.LightningModule):
         prediction = self.agent.forward(features)
         loss_dict = self.agent.compute_loss(features, targets, prediction)
         if isinstance(loss_dict, dict):
+            # per-step values of this rank: prog_bar=True converts each metric to a float after every step and
+            # sync_dist=True all-reduces each one (a GPU sync each); callbacks.MetricsBar shows them instead
             for key,value in loss_dict.items():
-                self.log(f"{logging_prefix}/"+key, value, on_step=True, on_epoch=False, prog_bar=True, sync_dist=True)
+                self.log(f"{logging_prefix}/"+key, value, on_step=True, on_epoch=False, prog_bar=False, sync_dist=False)
             return loss_dict["loss"]
         else:
             return loss_dict

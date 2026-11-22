@@ -92,6 +92,13 @@ class TemporalSelfAttention(BaseModule):
         self.num_heads = num_heads
         self.num_points = num_points
         self.num_bev_queue = num_bev_queue
+        # value is (bs * num_bev_queue, ...) with the queue interleaved per sample (stack(..., 1)), so value[:bs], which
+        # the offsets / weights are computed from, gives sample i the first-queue entry of sample i // num_bev_queue:
+        # samples of a batch interact, and only bs=1 (the per-scene evaluation) pairs each sample with its own entry.
+        # per_sample_query takes each sample's own entry (identical at bs=1). Off by default: the released checkpoints
+        # were trained with value[:bs]; batched evaluation turns it on to reproduce the per-scene results.
+        # (BEVFormerEncoder.per_sample_query: the same for the reference points; Bev_refiner sets both.)
+        self.per_sample_query = False
 
         self.sampling_offsets = nn.Linear(
             embed_dims * self.num_bev_queue, num_bev_queue * num_heads * num_levels * num_points * 2)
@@ -191,7 +198,7 @@ class TemporalSelfAttention(BaseModule):
         # assert (spatial_shapes[:, 0] * spatial_shapes[:, 1]).sum() == num_value
         # assert self.num_bev_queue == 2
 
-        query = torch.cat([value[:bs], query], -1)
+        query = torch.cat([value[::self.num_bev_queue] if self.per_sample_query else value[:bs], query], -1)
         value = self.value_proj(value)
 
         if key_padding_mask is not None:

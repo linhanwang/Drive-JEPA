@@ -16,10 +16,13 @@ defaults:
 
 split: trainval
 cache_path: ${oc.env:NAVSIM_EXP_ROOT}/navsim_cache
+cache_format: dir # dir: one directory per sample (CacheOnlyDataset); packed: shards + index (PackedCacheDataset)
+packed_u8_images: false # packed cache: uint8 images through the loader, divided by 255 on the GPU (bit-identical)
 use_cache_without_dataset: true # load the training samples from the cache. scene-filter will be ignored
 force_cache_computation: false
 experiment_name: navsim
-seed: 0 
+seed: 0
+ema_decay: 0.9999 # EMA of the weights (training/ema.py): validation runs on them and the checkpoints store them as state_dict; 0 disables
 
 dataloader:
   params:

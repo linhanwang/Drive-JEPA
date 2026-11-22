@@ -18,7 +18,10 @@ class DriveJEPAModel(nn.Module):
         self.poses_num=config.num_poses
         self.state_size=3
 
-        self._backbone = ResNetImgEncoder(config) if config.use_resnet else ImgEncoder(config)
+        if config.use_resnet:
+            self._backbone = ResNetImgEncoder(config)
+        else:
+            self._backbone = ImgEncoder(config)
 
         self.command_num=config.command_num
 
@@ -36,6 +39,21 @@ class DriveJEPAModel(nn.Module):
 
         self.b2d=config.b2d
         self.transform = self.make_transform()
+        # ResNet path: NormalizeMultiviewImage(mean, std, to_rgb=True) of the reference feature builder, on the GPU
+        self.register_buffer("resnet_mean", torch.tensor([123.675, 116.28, 103.53]).view(1, 1, 3, 1, 1), persistent=False)
+        self.register_buffer("resnet_stdinv", (1 / torch.tensor([58.395, 57.12, 57.375], dtype=torch.float64))
+                             .float().view(1, 1, 3, 1, 1), persistent=False)
+
+    def resnet_images(self, cam: torch.Tensor) -> torch.Tensor:
+        """one camera, uint8 (B, 3, h, w) as loaded (RGB) -> the reference's normalized float input, zero padded to a
+        multiple of 32 (PadMultiViewImage(size_divisor=32, pad_val=0), after the normalization)"""
+        x = cam.flip(1).float()  # to_rgb=True on an RGB-loaded image: channel swap, as the reference
+        x = (x - self.resnet_mean[0]) * self.resnet_stdinv[0]
+        h, w = x.shape[-2:]
+        ph, pw = (-h) % 32, (-w) % 32
+        if ph or pw:
+            x = torch.nn.functional.pad(x, (0, pw, 0, ph))
+        return x
 
     def make_transform(self):
         normalize = transforms.Normalize(
@@ -47,14 +65,18 @@ class DriveJEPAModel(nn.Module):
     def forward(self, features: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
         ego_status: torch.Tensor = features["ego_status"][:,-1]
 
-        if self._config.use_resnet:
-            # 4 surround cameras (b0, f0, l0, r0), already normalized in the feature builder
-            camera_feature = features["camera_feature"]
-        else:
-            # front camera f0 only, 2 frames
+        if self._config.use_resnet:  # the layout's cameras of the last frame, each at its own size
+            camera_feature = [self.resnet_images(features[f"camera_feature_{i}"]) for i in range(self._config.num_cams)]
+        else:  # front camera only, 2 frames
             features['lidar2img'] = features['lidar2img'][:, 1:2]
             cam_f_2 = features['camera_feature_2']
             cam_f_1 = features['camera_feature_1']
+            if cam_f_2.dtype == torch.uint8:  # packed cache u8_images: ToTensor's k/255 done here (bit-identical)
+                # divisor as a device tensor: CUDA division by a Python scalar multiplies by its reciprocal, 1 ulp off
+                # ToTensor's division for half of the 256 values
+                d = torch.tensor(255.0, device=cam_f_2.device)
+                cam_f_2 = cam_f_2.float().div(d)
+                cam_f_1 = cam_f_1.float().div(d)
             cam_f_2 = self.transform(cam_f_2)
             cam_f_1 = self.transform(cam_f_1)
             camera_feature = torch.cat([cam_f_2[:, None], cam_f_1[:, None]], dim=1)

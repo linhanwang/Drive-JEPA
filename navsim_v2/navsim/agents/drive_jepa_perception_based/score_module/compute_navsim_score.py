@@ -1,7 +1,5 @@
 from navsim.planning.simulation.planner.pdm_planner.simulation_v2.pdm_simulator import PDMSimulator
 from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
-import lzma
-import pickle
 from navsim.evaluate.pdm_score import transform_trajectory, fast_transform_trajectory, get_trajectory_as_array
 from navsim.common.dataclasses import Trajectory
 from navsim.planning.metric_caching.metric_cache import MetricCache
@@ -12,6 +10,7 @@ from navsim.planning.simulation.planner.pdm_planner.utils.pdm_enums import (
 )
 import numpy as np
 from .train_pdm_scorer import PDMScorerConfig, PDMScorer
+from navsim.planning.training.packed_cache import load_metric_cache, load_metric_scores_index
 from navsim.common.utils import mean_time_every_5_calls
 
 # metric_cache_loader = MetricCacheLoader(Path(os.getenv("NAVSIM_EXP_ROOT") + "/metric_cache"))
@@ -24,11 +23,6 @@ traffic_agents_policy = LogReplayTrafficAgents(simulator.proposal_sampling)
 
 def get_scores(args):
     return [get_sub_score(a["token"],a["poses"],a["test"]) for a in args]
-
-def load_metric_cache(metric_cache_path) -> MetricCache:
-    with lzma.open(metric_cache_path, "rb") as f:
-        metric_cache: MetricCache = pickle.load(f)
-    return metric_cache
 
 def before_score_proposals(metric_cache: MetricCache, poses, initial_ego_state):
     initial_ego_state = metric_cache.ego_state
@@ -51,8 +45,7 @@ def before_score_proposals(metric_cache: MetricCache, poses, initial_ego_state):
 
 def get_sub_score( metric_cache_path,poses,test):
     metric_cache = load_metric_cache(metric_cache_path)
-    scores_index_path = str(metric_cache_path).replace('train_metric_cache_v2_pruned', 'anchors_scores_index_v2')
-    scores_index = np.load(scores_index_path + '.npy')
+    scores_index = load_metric_scores_index(metric_cache_path, "anchors_scores_index_v2")
 
     simulated_states = before_score_proposals(metric_cache, poses, metric_cache.ego_state) 
     # infer traffic agents policy and update future observation

@@ -287,6 +287,17 @@ class RoPEAttention(nn.Module):
         self.w_dim = int(2 * ((head_dim // 3) // 2))
         self.grid_size = grid_size
         self.is_causal = is_causal
+        self._rope_key = None  # (N, H_patches, W_patches, dtype) of the cached cos/sin table, see prepare_rope
+        self._rope_tab = None
+
+    def prepare_rope(self, N, H_patches, W_patches, dtype, device):
+        """Compute the cos/sin table of an N-token (T, H_patches, W_patches) grid eagerly and cache it, so a
+        torch.compile'd forward reads it as a graph input instead of tracing the fp16 table arithmetic (torch 2.1
+        inductor fails its value-range analysis on it for some grids, e.g. 16x16: 'Invalid NaN comparison')."""
+        key = (N, H_patches, W_patches, dtype)
+        if self._rope_key != key or self._rope_tab[0].device != device:
+            self._rope_tab = self._rope_cos_sin(torch.arange(N, device=device), dtype, H_patches, W_patches)
+            self._rope_key = key
 
     def _get_frame_pos(self, ids, H_patches=None, W_patches=None):
         if H_patches is None or W_patches is None:
@@ -338,7 +349,17 @@ class RoPEAttention(nn.Module):
                 mask = torch.arange(int(grid_depth * self.grid_size * self.grid_size), device=x.device)
             else:
                 mask = torch.arange(int(T * H_patches * W_patches), device=x.device)
-            d_mask, h_mask, w_mask = self.separate_positions(mask, H_patches, W_patches)
+            # same rotation as the per-chunk path below, done on q and k at once over the full head dim (bit-identical,
+            # ~10% faster eager: no 6 slice/rotate/cat per layer and their backward fills)
+            if self._rope_key == (mask.numel(), H_patches, W_patches, q.dtype):
+                cos, sin = self._rope_tab  # prepared eagerly (prepare_rope); the compiled graph takes it as an input
+            else:
+                cos, sin = self._rope_cos_sin(mask, q.dtype, H_patches, W_patches)
+            qk = qkv[:2]
+            y = qk.unflatten(-1, (-1, 2))
+            y = torch.stack((-y[..., 1], y[..., 0]), dim=-1).flatten(-2)
+            qk = qk * cos + y * sin
+            return self._attend(qk[0], qk[1], v, attn_mask, B, N, C)
 
         s = 0
         # Rotate depth
@@ -364,12 +385,33 @@ class RoPEAttention(nn.Module):
             q = torch.cat([qd, qh, qw], dim=-1)
             k = torch.cat([kd, kh, kw], dim=-1)
 
+        return self._attend(q, k, v, attn_mask, B, N, C)
+
+    def _rope_cos_sin(self, ids, dtype, H_patches, W_patches):
+        """(N, head_dim) cos/sin that rotate_queries_or_keys applies to the depth/height/width chunks (same dtype and
+        frequency layout), identity on the remaining dims."""
+        cos, sin = [], []
+        for pos, d in zip(self.separate_positions(ids, H_patches, W_patches), (self.d_dim, self.h_dim, self.w_dim)):
+            omega = torch.arange(d // 2, dtype=dtype, device=ids.device)
+            omega /= d / 2.0
+            omega = 1.0 / 10000**omega
+            freq = torch.einsum("..., f -> ... f", pos, omega)
+            cos.append(freq.cos().repeat(1, 2))
+            sin.append(freq.sin().repeat(1, 2))
+        rest = self.head_dim - self.d_dim - self.h_dim - self.w_dim
+        if rest:
+            cos.append(cos[0].new_ones(ids.numel(), rest))
+            sin.append(sin[0].new_zeros(ids.numel(), rest))
+        return torch.cat(cos, -1), torch.cat(sin, -1)
+
+    def _attend(self, q, k, v, attn_mask, B, N, C):
         if attn_mask is not None or self.use_sdpa:
-            with torch.backends.cuda.sdp_kernel():
-                x = F.scaled_dot_product_attention(
-                    q, k, v, dropout_p=self.proj_drop_prob, is_causal=self.is_causal, attn_mask=attn_mask
-                )
-                attn = None
+            # no `with torch.backends.cuda.sdp_kernel():` (all backends on = the default anyway): under torch 2.1
+            # torch.compile it graph-breaks every layer (73 graphs, ~15% slower)
+            x = F.scaled_dot_product_attention(
+                q, k, v, dropout_p=self.proj_drop_prob, is_causal=self.is_causal, attn_mask=attn_mask
+            )
+            attn = None
         else:
             attn = (q @ k.transpose(-2, -1)) * self.scale  # [B, num_heads, D, D]
             attn = attn.softmax(dim=-1)

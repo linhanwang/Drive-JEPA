@@ -430,11 +430,15 @@ class MetricCacheProcessor:
         _drivable_area_map=self._pdm_closed._drivable_area_map
         _centerline=self._pdm_closed._centerline
 
+        # the drivable polygons as coordinate arrays (a small pickle; PDMOccupancyMap rebuilds the shapely polygons on
+        # load). float64: at the maps' UTM coordinates (northing 4e6) float32 moves the vertices by up to 0.125 m,
+        # and the caches of the reference runs (train_metric_cache_v2_pruned) and the navtest metric_cache_v2
+        # (metric_cache_processor.py) hold the exact map geometry
         _geometries=_drivable_area_map._geometries
         coord_list=[]
         for polygon in _geometries:
             coordinates=polygon.__geo_interface__['coordinates'][0]
-            coord=np.array(coordinates).astype(np.float32)
+            coord=np.array(coordinates, dtype=np.float64)
             coord_list.append(coord)
         _drivable_area_map._geometries=coord_list
         

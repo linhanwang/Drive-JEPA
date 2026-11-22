@@ -90,6 +90,9 @@ class Bev_refiner(nn.Module):
                 operation_order=('self_attn', 'norm', 'cross_attn', 'norm',
                                  'ffn', 'norm')),
         )
+        for m in self.bev_decoder.modules():  # encoder, temporal self- and spatial cross-attention
+            if hasattr(m, "per_sample_query"):
+                m.per_sample_query = config.refiner_per_sample
 
     def init_weights(self):
         """Initialize the transformer weights."""
